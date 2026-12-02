@@ -3,7 +3,7 @@ services:
     image: postgres:16
     entrypoint: ["/bin/sh", "/prepare-postgres.sh"]
     restart: unless-stopped
-    command: postgres -c wal_level=logical
+    command: postgres -c wal_level=logical -c hba_file=/etc/postgresql/pg_hba.conf
     environment:
       POSTGRES_USER: nocobase
       POSTGRES_PASSWORD: nocobase
@@ -17,8 +17,74 @@ services:
     volumes:
       - ./storage/db/postgres:/var/lib/postgresql/data
       - ./scripts/prepare-postgres.sh:/prepare-postgres.sh:ro
+      - ./replication/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
       - ./seed/prototype.sql:/docker-entrypoint-initdb.d/01-prototype.sql:ro
+    networks:
+      intranet:
+        ipv4_address: 10.0.2.30
+
+  replication-user:
+    image: postgres:16
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: nocobase
+      PGDATABASE: nocobase
+      PGPASSWORD: nocobase
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:?Set REPLICATION_PASSWORD in .env}
+    volumes:
+      - ./replication/create-user.sql:/create-user.sql:ro
     networks: [intranet]
+    command: ["psql", "-v", "ON_ERROR_STOP=1", "-f", "/create-user.sql"]
+
+  postgres-office-replica:
+    image: postgres:16
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/replica.sh"]
+    depends_on:
+      replication-user:
+        condition: service_completed_successfully
+    environment:
+      PGDATA: /var/lib/postgresql/replica/data
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:?Set REPLICATION_PASSWORD in .env}
+      REPLICA_NAME: office_replica
+      REPLICA_LISTEN_ADDRESSES: "*"
+    volumes:
+      - ./storage/db/office-replica:/var/lib/postgresql/replica
+      - ./replication/replica.sh:/replica.sh:ro
+    networks: [intranet]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U nocobase -d nocobase"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  postgres-home-replica:
+    image: postgres:16
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/replica.sh"]
+    depends_on:
+      replication-user:
+        condition: service_completed_successfully
+      home:
+        condition: service_healthy
+    environment:
+      PGDATA: /var/lib/postgresql/replica/data
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:?Set REPLICATION_PASSWORD in .env}
+      REPLICA_NAME: home_replica
+      REPLICA_LISTEN_ADDRESSES: 127.0.0.1
+    volumes:
+      - ./storage/db/home-replica:/var/lib/postgresql/replica
+      - ./replication/replica.sh:/replica.sh:ro
+    network_mode: service:home
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U nocobase -d nocobase"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
 
   prototype-migrations:
     image: postgres:16
